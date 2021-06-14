@@ -11,9 +11,14 @@ except ImportError:
 import logging
 import time
 import warnings
-from collections import Callable, namedtuple
+from collections import namedtuple
+try:
+    from collections.abc import Callable
+except ImportError:  # Python 2.7
+    from collections import Callable
 from contextlib import contextmanager
 from functools import wraps
+
 
 import pandas as pd
 import tables
@@ -21,7 +26,6 @@ import tlz as tz
 
 from . import utils
 from .utils.logutil import log_start_finish
-from collections import namedtuple
 
 warnings.filterwarnings('ignore', category=tables.NaturalNameWarning)
 logger = logging.getLogger(__name__)
@@ -92,6 +96,178 @@ def clear_cache(scope=None):
         for m in tz.filter(lambda x: x.scope == scope, _MEMOIZED.values()):
             m.value.clear_cached()
         logger.debug('cleared cached values with scope {!r}'.format(scope))
+
+
+def clear_injectable(injectable_name):
+    """
+    Clear the cached value of an injectable. *Added in Orca v1.6.*
+
+    Parameters
+    ----------
+    name: str
+        Name of injectable to clear.
+
+    """
+    _INJECTABLES[injectable_name].clear_cached()
+
+
+def clear_table(table_name):
+    """
+    Clear the cached copy of an entire table. *Added in Orca v1.6.*
+
+    Parameters
+    ----------
+    name: str
+        Name of table to clear.
+
+    """
+    _TABLES[table_name].clear_cached()
+
+
+def clear_column(table_name, column_name):
+    """
+    Clear the cached copy of a dynamically generated column.
+    *Added in Orca v1.6.*
+
+    Parameters
+    ----------
+    table_name: str
+        Table containing the column to clear.
+    column_name: str
+        Name of the column to clear.
+
+    """
+    _COLUMNS[(table_name, column_name)].clear_cached()
+
+
+def clear_columns(table_name, columns=None):
+    """
+    Clear all (or a specified list) of the dynamically generated columns
+    associated with a table. *Added in Orca v1.6.*
+
+    Parameters
+    ----------
+    table_name: str
+        Table name.
+    columns:  list of str, optional, default None
+        List of columns to clear. If None, all extra/computed
+        columns in the table will be cleeared.
+
+    """
+    if columns is None:
+        tab = get_table(table_name)
+        cols = tab.columns
+        local_cols = tab.local_columns
+        columns = [c for c in cols if c not in local_cols]
+        print('****************')
+        print(columns)
+
+    for col in columns:
+        clear_column(table_name, col)
+
+
+def _update_scope(wrapper, new_scope=None):
+    """
+    Update the cache scope for a wrapper (in place).
+    *Added in Orca v1.6.*
+
+    Parameters
+    ----------
+    wrapper: object
+        Should be an instance of wrapper with attributes
+        `cache`, `cache_scope` and method `clear_cached`.
+    new_scope: str, optional default None
+        The new scope value. None implies no caching.
+
+    """
+    # allowable scopes, values indicate the update granularity
+    scopes = {
+        None: 0,
+        _CS_STEP: 1,
+        _CS_ITER: 2,
+        _CS_FOREVER: 3
+    }
+    if new_scope not in scopes.keys():
+        msg = '{} is not an allowed cache scope, '.format(new_scope)
+        msg += 'allowed scopes are {}'.format(list(scopes.keys()))
+        raise ValueError(msg)
+
+    # update the cache properties
+    curr_cache = wrapper.cache
+    curr_scope = wrapper.cache_scope
+    if new_scope is None:
+        # set to defaults, i.e. no caching
+        wrapper.cache = False
+        wrapper.cache_scope = _CS_FOREVER
+    else:
+        wrapper.cache = True
+        wrapper.cache_scope = new_scope
+
+    # clear out any existing caches if the provided scope is
+    # more granular than the existing
+    old_granularity = scopes[curr_scope]
+    new_granularity = scopes[new_scope]
+    if new_granularity < old_granularity:
+        wrapper.clear_cached()
+
+
+def update_injectable_scope(name, new_scope=None):
+    """
+    Update the cache scope for a wrapped injectable function.
+    Clears the cache if the new scope is more granular
+    than the existing. *Added in Orca v1.6.*
+
+    Parameters
+    ----------
+    name: str
+        Name of the injectable to update.
+    new_scope: str, optional default None
+        Valid values: None, 'forever', 'iteration', 'step'
+        None implies no caching.
+
+    """
+    _update_scope(
+        get_raw_injectable(name), new_scope)
+
+
+def update_column_scope(table_name, column_name, new_scope=None):
+    """
+    Update the cache scope for a wrapped column function. Clears
+    the cache if the new scope is more granular than the existing.
+    *Added in Orca v1.6.*
+
+    Parameters
+    ----------
+    table_name: str
+        Name of the table.
+    column_name: str
+        Name of the column to update.
+    new_scope: str, optional default None
+        Valid values: None, 'forever', 'iteration', 'step'
+        None implies no caching.
+
+    """
+    _update_scope(
+        get_raw_column(table_name, column_name), new_scope)
+
+
+def update_table_scope(name, new_scope=None):
+    """
+    Update the cache scope for a wrapped table function. Clears
+    the cache if the new scope is more granular than the existing.
+    *Added in Orca v1.6.*
+
+    Parameters
+    ----------
+    name: str
+        Name of the table to update.
+    new_scope: str, optional default None
+        Valid values: None, 'forever', 'iteration', 'step'
+        None implies no caching.
+
+    """
+    _update_scope(
+        get_raw_table(name), new_scope)
 
 
 def enable_cache():
@@ -992,8 +1168,8 @@ def _collect_variables(names, expressions=None):
         expressions = []
     offset = len(names) - len(expressions)
     labels_map = dict(tz.concatv(
-        tz.compatibility.zip(names[:offset], names[:offset]),
-        tz.compatibility.zip(names[offset:], expressions)))
+        zip(names[:offset], names[:offset]),
+        zip(names[offset:], expressions)))
 
     all_variables = tz.merge(_INJECTABLES, _TABLES)
     variables = {}

@@ -1,3 +1,14 @@
+v1.6
+====
+
+* New functionality to clear cache and update cache scope: https://udst.github.io/orca/core.html#caching
+* Server module deprecated
+
+v1.5.4
+======
+
+* Support for PyToolz 0.11+
+
 v1.5.3
 ======
 
