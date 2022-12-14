@@ -2343,7 +2343,7 @@ def need_to_recompute(deps):
     
     """
     recompute = False
-    for key, version in deps.iteritems():
+    for key, version in deps.items():
         node = get_deptree_node(key)
         if len(node.dependencies) > 0:
             recompute = need_to_recompute(node.dependencies)
@@ -2371,7 +2371,7 @@ def get_deptree_node(key):
     return None
 
 def record_versions_of_dependents(obj):
-    for key, _ in obj.dependencies.iteritems():
+    for key, _ in obj.dependencies.items():
         obj.dependencies[key] = get_deptree_node(key).version
 
 def init_dependencies(dependencies):
