@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orca"
+version = "1.8"
+description = "Python library for task orchestration"
+readme = "README.rst"
+license = "BSD-3-Clause"
+authors = [
+    { name = "UrbanSim Inc.", email = "info@urbansim.com" },
+]
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "pandas>=2.3,<3.0",
+    "tables>=3.7",
+    "toolz>=0.8.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/udst/orca"
+
+[tool.setuptools.packages.find]
+exclude = ["*.tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+]

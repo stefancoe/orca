@@ -2,20 +2,12 @@
 # Copyright (C) 2022 UrbanSim Inc.
 # See full license in LICENSE.
 
-from __future__ import print_function
-
-try:
-    from inspect import getfullargspec as getargspec
-except ImportError:
-    from inspect import getargspec
+import inspect
 import logging
 import time
 import warnings
 from collections import namedtuple
-try:
-    from collections.abc import Callable
-except ImportError:  # Python 2.7
-    from collections import Callable
+from collections.abc import Callable
 from contextlib import contextmanager
 from functools import wraps
 
@@ -29,6 +21,21 @@ from .utils.logutil import log_start_finish
 
 warnings.filterwarnings('ignore', category=tables.NaturalNameWarning)
 logger = logging.getLogger(__name__)
+
+_ArgSpec = namedtuple('_ArgSpec', ['args', 'defaults'])
+
+
+def _getargspec(func):
+    """Extract argument names and defaults using inspect.signature."""
+    sig = inspect.signature(func)
+    args = []
+    defaults = []
+    for param in sig.parameters.values():
+        if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD):
+            args.append(param.name)
+            if param.default is not param.empty:
+                defaults.append(param.default)
+    return _ArgSpec(args, tuple(defaults) if defaults else None)
 
 _TABLES = {}
 _COLUMNS = {}
@@ -575,7 +582,7 @@ class TableFuncWrapper(object):
             copy_col=True):
         self.name = name
         self._func = func
-        self._argspec = getargspec(func)
+        self._argspec = _getargspec(func)
         self.cache = cache
         self.cache_scope = cache_scope
         self.copy_col = copy_col
@@ -790,7 +797,7 @@ class _ColumnFuncWrapper(object):
         self.table_name = table_name
         self.name = column_name
         self._func = func
-        self._argspec = getargspec(func)
+        self._argspec = _getargspec(func)
         self.cache = cache
         self.cache_scope = cache_scope
 
@@ -912,7 +919,7 @@ class _InjectableFuncWrapper(object):
     def __init__(self, name, func, cache=False, cache_scope=_CS_FOREVER):
         self.name = name
         self._func = func
-        self._argspec = getargspec(func)
+        self._argspec = _getargspec(func)
         self.cache = cache
         self.cache_scope = cache_scope
 
@@ -964,7 +971,7 @@ class _StepFuncWrapper(object):
     def __init__(self, step_name, func):
         self.name = step_name
         self._func = func
-        self._argspec = getargspec(func)
+        self._argspec = _getargspec(func)
 
     def __call__(self):
         with log_start_finish('calling step {!r}'.format(self.name), logger):

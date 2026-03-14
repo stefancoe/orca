@@ -1,3 +1,14 @@
+v1.8
+====
+
+* Support for Python 3.10 through 3.14
+* Upgraded to pandas >= 2.3, tables >= 3.7
+* Replaced deprecated ``getfullargspec`` with ``inspect.signature`` for Python 3.14 compatibility
+* Replaced deprecated ``iteritems()`` with ``items()`` for pandas 2.0+ compatibility
+* Removed Python 2 compatibility code
+* Migrated from setup.py to pyproject.toml for modern packaging (uv/pip compatible)
+* Removed pandana dependency
+
 v1.7
 ====
 
