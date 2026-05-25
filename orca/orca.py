@@ -39,6 +39,7 @@ def _getargspec(func):
 
 _TABLES = {}
 _COLUMNS = {}
+_LOCAL_COLUMNS = {}
 _STEPS = {}
 _BROADCASTS = {}
 _INJECTABLES = {}
@@ -52,6 +53,7 @@ _MEMOIZED = {}
 _CS_FOREVER = 'forever'
 _CS_ITER = 'iteration'
 _CS_STEP = 'step'
+_CS_DTREE = 'dtree'
 
 CacheItem = namedtuple('CacheItem', ['name', 'value', 'scope'])
 
@@ -351,6 +353,8 @@ class DataFrameWrapper(object):
         self.name = name
         self.local = frame
         self.copy_col = copy_col
+        for col in frame.columns:
+            _LOCAL_COLUMNS[(name, col)] = _LocalSeriesWrapper(name, col)
 
     @property
     def columns(self):
@@ -434,6 +438,7 @@ class DataFrameWrapper(object):
         logger.debug('updating column {!r} in table {!r}'.format(
             column_name, self.name))
         self.local[column_name] = series
+        increment_node_version((self.name, column_name))
 
     def __setitem__(self, key, value):
         return self.update_col(key, value)
@@ -532,6 +537,7 @@ class DataFrameWrapper(object):
                 raise ValueError(err_msg)
 
         self.local.loc[series.index, column_name] = series
+        increment_node_version((self.name, column_name))
 
     def __len__(self):
         return len(self.local)
@@ -545,7 +551,7 @@ class DataFrameWrapper(object):
         for col in _columns_for_table(self.name).values():
             col.clear_cached()
         logger.debug('cleared cached columns for table {!r}'.format(self.name))
-
+   
 
 class TableFuncWrapper(object):
     """
@@ -559,13 +565,17 @@ class TableFuncWrapper(object):
         Callable that returns a DataFrame.
     cache : bool, optional
         Whether to cache the results of calling the wrapped function.
-    cache_scope : {'step', 'iteration', 'forever'}, optional
+    cache_scope : {'step', 'iteration', 'forever', 'dtree'}, optional
         Scope for which to cache data. Default is to cache forever
         (or until manually cleared). 'iteration' caches data for each
         complete iteration of the pipeline, 'step' caches data for
-        a single step of the pipeline.
+        a single step of the pipeline. 'dtree' uses a dependencies graph.
     copy_col : bool, optional
         Whether to return copies when evaluating columns.
+    dependencies: list, optional
+        List of explicit dependencies (columns, tables, injectables)
+        to be used if cache_scope = 'dtree'. Columns are of the form 
+        'table.column_name'.
 
     Attributes
     ----------
@@ -579,7 +589,7 @@ class TableFuncWrapper(object):
     """
     def __init__(
             self, name, func, cache=False, cache_scope=_CS_FOREVER,
-            copy_col=True):
+            copy_col=True, dependencies = []):
         self.name = name
         self._func = func
         self._argspec = _getargspec(func)
@@ -589,7 +599,11 @@ class TableFuncWrapper(object):
         self._columns = []
         self._index = None
         self._len = 0
+        self.version = 0
+        # dict that records last seen versions of the dependencies 
+        self.dependencies = init_dependencies(dependencies) 
 
+     
     @property
     def columns(self):
         """
@@ -628,7 +642,12 @@ class TableFuncWrapper(object):
         Also updates attributes like columns, index, and length.
 
         """
-        if _CACHING and self.cache and self.name in _TABLE_CACHE:
+        use_cached = _CACHING and self.cache and self.name in _TABLE_CACHE
+        
+        if self.cache_scope == _CS_DTREE:
+            use_cached = use_cached and (not need_to_recompute(self.dependencies))
+            
+        if use_cached:
             logger.debug('returning table {!r} from cache'.format(self.name))
             return _TABLE_CACHE[self.name].value
 
@@ -639,7 +658,9 @@ class TableFuncWrapper(object):
             kwargs = _collect_variables(names=self._argspec.args,
                                         expressions=self._argspec.defaults)
             frame = self._func(**kwargs)
-
+            self.version = self.version + 1
+            record_versions_of_dependents(self)
+                
         self._columns = list(frame.columns)
         self._index = frame.index
         self._len = len(frame)
@@ -775,11 +796,15 @@ class _ColumnFuncWrapper(object):
         index matching the table to which it is being added.
     cache : bool, optional
         Whether to cache the result of calling the wrapped function.
-    cache_scope : {'step', 'iteration', 'forever'}, optional
+    cache_scope : {'step', 'iteration', 'forever', 'dtree'}, optional
         Scope for which to cache data. Default is to cache forever
         (or until manually cleared). 'iteration' caches data for each
         complete iteration of the pipeline, 'step' caches data for
-        a single step of the pipeline.
+        a single step of the pipeline. 'dtree' uses a dependencies graph.
+    dependencies: list, optional
+        List of explicit dependencies (columns, tables, injectables)
+        to be used if cache_scope = 'dtree'. Columns are of the form 
+        'table.column_name'.
 
     Attributes
     ----------
@@ -793,22 +818,29 @@ class _ColumnFuncWrapper(object):
     """
     def __init__(
             self, table_name, column_name, func, cache=False,
-            cache_scope=_CS_FOREVER):
+            cache_scope=_CS_FOREVER, dependencies = []):
         self.table_name = table_name
         self.name = column_name
         self._func = func
         self._argspec = _getargspec(func)
         self.cache = cache
         self.cache_scope = cache_scope
+        self.version = 0
+        # dict that records last seen versions of the dependencies 
+        self.dependencies = init_dependencies(dependencies)
 
     def __call__(self):
         """
         Evaluate the wrapped function and return the result.
 
         """
-        if (_CACHING and
+        use_cached = (_CACHING and
                 self.cache and
-                (self.table_name, self.name) in _COLUMN_CACHE):
+                (self.table_name, self.name) in _COLUMN_CACHE)
+        if self.cache_scope == _CS_DTREE:
+            use_cached = use_cached and (not need_to_recompute(self.dependencies))             
+        
+        if use_cached:
             logger.debug(
                 'returning column {!r} for table {!r} from cache'.format(
                     self.name, self.table_name))
@@ -820,6 +852,9 @@ class _ColumnFuncWrapper(object):
             kwargs = _collect_variables(names=self._argspec.args,
                                         expressions=self._argspec.defaults)
             col = self._func(**kwargs)
+            # increase version and record versions of dependents
+            self.version = self.version + 1
+            record_versions_of_dependents(self)
 
         if self.cache:
             _COLUMN_CACHE[(self.table_name, self.name)] = CacheItem(
@@ -853,6 +888,12 @@ class _ColumnFuncWrapper(object):
         """
         return utils.func_source_data(self._func)
 
+class _LocalSeriesWrapper(object):
+    def __init__(self, table_name, column_name):
+        self.table_name = table_name
+        self.name = column_name
+        self.version = 0
+        self.dependencies = {}
 
 class _SeriesWrapper(object):
     """
@@ -880,6 +921,8 @@ class _SeriesWrapper(object):
         self.table_name = table_name
         self.name = column_name
         self._column = series
+        self.version = 0
+        self.dependencies = {}
 
     def __call__(self):
         return self._column
@@ -902,11 +945,15 @@ class _InjectableFuncWrapper(object):
     func : callable
     cache : bool, optional
         Whether to cache the result of calling the wrapped function.
-    cache_scope : {'step', 'iteration', 'forever'}, optional
+    cache_scope : {'step', 'iteration', 'forever', 'dtree'}, optional
         Scope for which to cache data. Default is to cache forever
         (or until manually cleared). 'iteration' caches data for each
         complete iteration of the pipeline, 'step' caches data for
-        a single step of the pipeline.
+        a single step of the pipeline. 'dtree' uses a dependencies graph.
+    dependencies: list, optional
+        List of explicit dependencies (columns, tables, injectables)
+        to be used if cache_scope = 'dtree'. Columns are of the form 
+        'table.column_name'.
 
     Attributes
     ----------
@@ -916,15 +963,21 @@ class _InjectableFuncWrapper(object):
         Whether caching is enabled for this injectable function.
 
     """
-    def __init__(self, name, func, cache=False, cache_scope=_CS_FOREVER):
+    def __init__(self, name, func, cache=False, cache_scope=_CS_FOREVER, dependencies = []):
         self.name = name
         self._func = func
         self._argspec = _getargspec(func)
         self.cache = cache
         self.cache_scope = cache_scope
+        self.version = 0
+        # dict that records last seen versions of the dependencies 
+        self.dependencies = init_dependencies(dependencies)
 
     def __call__(self):
-        if _CACHING and self.cache and self.name in _INJECTABLE_CACHE:
+        use_cached = _CACHING and self.cache and self.name in _INJECTABLE_CACHE
+        if self.cache_scope == _CS_DTREE:
+            use_cached = use_cached and (not need_to_recompute(self.dependencies))
+        if use_cached:
             logger.debug(
                 'returning injectable {!r} from cache'.format(self.name))
             return _INJECTABLE_CACHE[self.name].value
@@ -935,7 +988,9 @@ class _InjectableFuncWrapper(object):
             kwargs = _collect_variables(names=self._argspec.args,
                                         expressions=self._argspec.defaults)
             result = self._func(**kwargs)
-
+            self.version = self.version + 1
+            record_versions_of_dependents(self)
+            
         if self.cache:
             _INJECTABLE_CACHE[self.name] = CacheItem(
                 self.name, result, self.cache_scope)
@@ -1147,7 +1202,7 @@ def _collect_variables(names, expressions=None):
 
 def add_table(
         table_name, table, cache=False, cache_scope=_CS_FOREVER,
-        copy_col=True):
+        copy_col=True, **kwargs):
     """
     Register a table with Orca.
 
@@ -1178,7 +1233,7 @@ def add_table(
     """
     if isinstance(table, Callable):
         table = TableFuncWrapper(table_name, table, cache=cache,
-                                 cache_scope=cache_scope, copy_col=copy_col)
+                                 cache_scope=cache_scope, copy_col=copy_col, **kwargs)
     else:
         table = DataFrameWrapper(table_name, table, copy_col=copy_col)
 
@@ -1192,7 +1247,7 @@ def add_table(
 
 
 def table(
-        table_name=None, cache=False, cache_scope=_CS_FOREVER, copy_col=True):
+        table_name=None, cache=False, cache_scope=_CS_FOREVER, copy_col=True, **kwargs):
     """
     Decorates functions that return DataFrames.
 
@@ -1213,7 +1268,7 @@ def table(
             name = func.__name__
         add_table(
             name, func, cache=cache, cache_scope=cache_scope,
-            copy_col=copy_col)
+            copy_col=copy_col, **kwargs)
         return func
     return decorator
 
@@ -1282,7 +1337,7 @@ def table_type(table_name):
 
 
 def add_column(
-        table_name, column_name, column, cache=False, cache_scope=_CS_FOREVER):
+        table_name, column_name, column, cache=False, cache_scope=_CS_FOREVER, **kwargs):
     """
     Add a new column to a table from a Series or callable.
 
@@ -1312,7 +1367,7 @@ def add_column(
         column = \
             _ColumnFuncWrapper(
                 table_name, column_name, column,
-                cache=cache, cache_scope=cache_scope)
+                cache=cache, cache_scope=cache_scope, **kwargs)
     else:
         column = _SeriesWrapper(table_name, column_name, column)
 
@@ -1326,7 +1381,7 @@ def add_column(
     return column
 
 
-def column(table_name, column_name=None, cache=False, cache_scope=_CS_FOREVER):
+def column(table_name, column_name=None, cache=False, cache_scope=_CS_FOREVER, **kwargs):
     """
     Decorates functions that return a Series.
 
@@ -1347,7 +1402,7 @@ def column(table_name, column_name=None, cache=False, cache_scope=_CS_FOREVER):
         else:
             name = func.__name__
         add_column(
-            table_name, name, func, cache=cache, cache_scope=cache_scope)
+            table_name, name, func, cache=cache, cache_scope=cache_scope, **kwargs)
         return func
     return decorator
 
@@ -1489,7 +1544,7 @@ def _memoize_function(f, name, cache_scope=_CS_FOREVER):
 
 def add_injectable(
         name, value, autocall=True, cache=False, cache_scope=_CS_FOREVER,
-        memoize=False):
+        memoize=False, **kwargs):
     """
     Add a value that will be injected into other functions.
 
@@ -1526,7 +1581,7 @@ def add_injectable(
     if isinstance(value, Callable):
         if autocall:
             value = _InjectableFuncWrapper(
-                name, value, cache=cache, cache_scope=cache_scope)
+                name, value, cache=cache, cache_scope=cache_scope, **kwargs)
             # clear any cached data from a previously registered value
             value.clear_cached()
         elif not autocall and memoize:
@@ -1538,7 +1593,7 @@ def add_injectable(
 
 def injectable(
         name=None, autocall=True, cache=False, cache_scope=_CS_FOREVER,
-        memoize=False):
+        memoize=False, **kwargs):
     """
     Decorates functions that will be injected into other functions.
 
@@ -1559,7 +1614,7 @@ def injectable(
             n = func.__name__
         add_injectable(
             n, func, autocall=autocall, cache=cache, cache_scope=cache_scope,
-            memoize=memoize)
+            memoize=memoize, **kwargs)
         return func
     return decorator
 
@@ -2278,3 +2333,59 @@ def eval_step(name, **kwargs):
     """
     with injectables(**kwargs):
         return get_step(name)()
+
+def need_to_recompute(deps):
+    """
+    Recursively traverses the tree and returns True if any of the recorded versions 
+    of the dependencies is smaller than the actual version of that node. Otherwise False.
+    
+    Parameters
+    ----------
+    deps : dictionary
+        Dictionary of the form {(dataset, column_name): version}
+        
+    Returns
+    -------
+    logical
+    
+    """
+    recompute = False
+    for key, version in deps.items():
+        node = get_deptree_node(key)
+        if len(node.dependencies) > 0:
+            recompute = need_to_recompute(node.dependencies)
+        if recompute or version < 0 or node.version > version:
+            return True
+    return recompute
+
+def increment_node_version(key):
+    node = get_deptree_node(key)
+    node.version = node.version + 1
+
+def get_deptree_node(key):
+    class _MockNode(object):
+        # need to have this for the case when the object is not a wrapper class
+        def __init__(self, name):
+            self.name = name
+            self.dependencies = {}
+            self.version = 0
+            
+    for d in (_LOCAL_COLUMNS, _COLUMNS, _TABLES, _INJECTABLES):
+        if key in d.keys():
+            if isinstance(d[key], (_ColumnFuncWrapper, _InjectableFuncWrapper, TableFuncWrapper, _LocalSeriesWrapper, _SeriesWrapper)):
+                return d[key]
+            return _MockNode(key)
+    return None
+
+def record_versions_of_dependents(obj):
+    for key, _ in obj.dependencies.items():
+        obj.dependencies[key] = get_deptree_node(key).version
+
+def init_dependencies(dependencies):
+    deps = {} 
+    for dep in dependencies:
+        key = dep
+        if is_expression(key): # convert into a tuple (table, column_name)
+            key = tuple(key.split(".")) 
+        deps[key] = -1 
+    return deps
