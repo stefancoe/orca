@@ -1,5 +1,5 @@
 import pandas as pd
-from pandas.util import testing as pdt
+import pandas.testing as pdt
 import orca
 
 df = pd.DataFrame(
@@ -76,7 +76,7 @@ assert orca.get_raw_table('tablef').version == 1
 pdt.assert_series_equal(orca.get_table("tablef").o, tbl2.x, check_names = False)
 assert orca.get_raw_table('tablef').version == 2 # the above call triggered new computation
 tbl2.update_col('x', tbl2.x * 2) # triggers computing table1.c and tablef.q
-assert orca.get_table("tablef").q[0], (series + 400).sum()
+assert orca.get_table("tablef").q.iloc[0] == (series + 400).sum()
 assert orca.get_raw_table('tablef').version == 3
-assert orca.get_table("tablef").p[0] == 600
+assert orca.get_table("tablef").p.iloc[0] == 600
 assert orca.get_raw_table('tablef').version == 3 # no recomputing
